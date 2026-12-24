@@ -30,9 +30,11 @@ from .api import (
     ChronoSnapError,
     ChronoSnapNotFoundError,
 )
+from .camera_proxy import create_snapshot_source
 from .const import (
     CONF_ACTIVE_STATE,
     CONF_AUTO_CLEANUP,
+    CONF_CAMERA_ENTITY,
     CONF_CAPTURE_QUALITY,
     CONF_DEBOUNCE_SECONDS,
     CONF_DURATION_ENTITY,
@@ -75,6 +77,8 @@ from .const import (
     STATUS_STOPPING,
     STORAGE_KEY,
     STORAGE_VERSION,
+    STREAM_TYPE_HA_CAMERA,
+    STREAM_TYPE_HTTP,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -90,6 +94,14 @@ class Recording:
         "capturing", "completed", "building", "failed", "cleanup", "cleanup_failed"
     ] = "capturing"
     video_id: int | None = None
+    snapshot_secret_hash: str | None = None
+
+    def as_storage(self) -> dict[str, Any]:
+        """Keep the existing storage shape when no snapshot credential is needed."""
+        data = asdict(self)
+        if self.snapshot_secret_hash is None:
+            data.pop("snapshot_secret_hash")
+        return data
 
 
 class ProfileCoordinator:
@@ -109,6 +121,8 @@ class ProfileCoordinator:
             entry.options.get(CONF_PROFILES, {})
         )
         self.recordings: dict[str, Recording] = {}
+        # The first capture can arrive before the create-job response.
+        self._pending_snapshots: dict[str, tuple[str, str]] = {}
         self.failed_recordings: dict[str, list[Recording]] = {}
         self.capture_counts: dict[str, int | None] = {}
         self.last_errors: dict[str, str] = {}
@@ -137,6 +151,23 @@ class ProfileCoordinator:
             for pid, rec in self.recordings.items()
             if rec.phase == "capturing"
         }
+
+    def snapshot_grant(self, profile_id: str) -> tuple[str, str] | None:
+        """Authorize only pending/active captures using original recording settings."""
+        if not self._running:
+            return None
+        if pending := self._pending_snapshots.get(profile_id):
+            return pending
+        recording = self.recordings.get(profile_id)
+        if (
+            recording is not None
+            and recording.phase == "capturing"
+            and recording.snapshot_secret_hash
+            and recording.profile.get(CONF_STREAM_TYPE) == STREAM_TYPE_HA_CAMERA
+            and (entity := recording.profile.get(CONF_CAMERA_ENTITY))
+        ):
+            return entity, recording.snapshot_secret_hash
+        return None
 
     def _lock(self, profile_id: str) -> asyncio.Lock:
         return self._locks.setdefault(profile_id, asyncio.Lock())
@@ -219,10 +250,11 @@ class ProfileCoordinator:
             await self._store.async_save(
                 {
                     "recordings": {
-                        pid: asdict(record) for pid, record in self.recordings.items()
+                        pid: record.as_storage()
+                        for pid, record in self.recordings.items()
                     },
                     "failed_recordings": {
-                        pid: [asdict(record) for record in records]
+                        pid: [record.as_storage() for record in records]
                         for pid, records in self.failed_recordings.items()
                         if records
                     },
@@ -600,10 +632,25 @@ class ProfileCoordinator:
                 await self._async_save()
             self.last_errors.pop(profile_id, None)
             try:
+                stream_type = profile[CONF_STREAM_TYPE]
+                snapshot_hash = None
+                if stream_type == STREAM_TYPE_HA_CAMERA:
+                    entity = profile.get(CONF_CAMERA_ENTITY)
+                    if not entity:
+                        raise ChronoSnapError(
+                            "No Home Assistant camera entity configured"
+                        )
+                    url, snapshot_hash = create_snapshot_source(
+                        self.hass, self.entry.entry_id, profile_id, profile
+                    )
+                    self._pending_snapshots[profile_id] = (entity, snapshot_hash)
+                    stream_type = STREAM_TYPE_HTTP
+                else:
+                    url = profile[CONF_STREAM_URL]
                 job = await self.client.create_job(
                     name=f"{profile[CONF_PROFILE_NAME]} {datetime.now().strftime('%Y-%m-%d %H:%M')}",
-                    url=profile[CONF_STREAM_URL],
-                    stream_type=profile[CONF_STREAM_TYPE],
+                    url=url,
+                    stream_type=stream_type,
                     start_datetime=datetime.now(UTC).isoformat(),
                     interval_seconds=self._calculate_interval(profile),
                     framerate=profile.get(CONF_FPS, DEFAULT_FPS),
@@ -613,7 +660,10 @@ class ProfileCoordinator:
                     tag_ids=profile.get(CONF_TAG_IDS),
                 )
                 job_id = self._resource_id(job)
-                self.recordings[profile_id] = Recording(job_id, profile)
+                self.recordings[profile_id] = Recording(
+                    job_id, profile, snapshot_secret_hash=snapshot_hash
+                )
+                self._pending_snapshots.pop(profile_id, None)
                 self.last_jobs[profile_id] = job_id
                 self.capture_counts[profile_id] = 0
                 await self._async_save()
@@ -625,6 +675,9 @@ class ProfileCoordinator:
                     self._schedule_stop(profile_id)
             except ChronoSnapError as err:
                 await self._error(profile_id, f"Could not start recording: {err}")
+            finally:
+                # On an ambiguous create-job failure the URL must fail closed.
+                self._pending_snapshots.pop(profile_id, None)
             self._fire_update()
 
     @staticmethod
@@ -681,6 +734,7 @@ class ProfileCoordinator:
                             raise
                         await asyncio.sleep(self.STOP_RETRY_DELAY)
                 recording.phase = "completed"
+                recording.snapshot_secret_hash = None
                 await self._async_save()
             if recording.phase == "completed":
                 profile = recording.profile
@@ -728,6 +782,7 @@ class ProfileCoordinator:
                 server_status = job.get("status")
                 if server_status == "completed":
                     recording.phase = "completed"
+                    recording.snapshot_secret_hash = None
                     self.last_errors.pop(profile_id, None)
                     await self._async_save()
                 elif server_status not in ("active", "sleeping", "warning"):

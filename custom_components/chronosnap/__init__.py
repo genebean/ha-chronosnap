@@ -18,6 +18,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import ChronoSnapAuthError, ChronoSnapClient, ChronoSnapError
+from .camera_proxy import ChronoSnapSnapshotView
 from .const import (
     CONF_API_KEY,
     CONF_ENABLED,
@@ -32,6 +33,12 @@ from .entity import server_device_info
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.SWITCH, Platform.BUTTON]
+
+
+async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
+    """Register the shared HTTP view once; unloaded entries deny all requests."""
+    hass.http.register_view(ChronoSnapSnapshotView(hass))
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

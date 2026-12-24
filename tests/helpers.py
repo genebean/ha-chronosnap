@@ -28,6 +28,7 @@ for name in (
     "homeassistant.exceptions",
     "homeassistant.helpers",
     "homeassistant.helpers.event",
+    "homeassistant.helpers.network",
     "homeassistant.helpers.storage",
     "homeassistant.helpers.device_registry",
     "homeassistant.helpers.entity_registry",
@@ -38,6 +39,8 @@ for name in (
     "homeassistant.helpers.update_coordinator",
     "homeassistant.components",
     "homeassistant.components.sensor",
+    "homeassistant.components.camera",
+    "homeassistant.components.http",
     "homeassistant.components.switch",
     "homeassistant.components.button",
     "homeassistant.components.persistent_notification",
@@ -208,6 +211,17 @@ constants.CONF_URL = "url"
 exceptions = sys.modules["homeassistant.exceptions"]
 exceptions.HomeAssistantError = HomeAssistantError
 exceptions.ConfigEntryAuthFailed = ConfigEntryAuthFailed
+
+
+class NoURLAvailableError(HomeAssistantError):
+    pass
+
+
+network = sys.modules["homeassistant.helpers.network"]
+network.NoURLAvailableError = NoURLAvailableError
+network.get_url = lambda hass, **kwargs: "http://homeassistant.local:8123"
+sys.modules["homeassistant.components.http"].HomeAssistantView = object
+sys.modules["homeassistant.components.camera"].async_get_image = AsyncMock()
 event_helpers = sys.modules["homeassistant.helpers.event"]
 event_helpers.async_track_state_change_event = track_state
 event_helpers.async_track_time_interval = track_interval
@@ -259,6 +273,7 @@ package.__path__ = [
     str(Path(__file__).resolve().parents[1] / "custom_components" / "chronosnap")
 ]
 api = import_module("_chronosnap_test.api")
+camera_proxy = import_module("_chronosnap_test.camera_proxy")
 coordinator = import_module("_chronosnap_test.coordinator")
 flow = import_module("_chronosnap_test.config_flow")
 integration = import_module("_chronosnap_test.__init__")
@@ -287,6 +302,7 @@ class Hass:
         self.entities = Registry()
         self.data = {}
         self.notifications = []
+        self.http = SimpleNamespace(register_view=lambda view: None)
         self.bus = Bus()
         self.state_values = {}
         self.states = SimpleNamespace(get=self.state_values.get)

@@ -36,16 +36,19 @@ from .api import (
     ChronoSnapConnectionError,
     ChronoSnapError,
 )
+from .camera_proxy import validate_base_url
 from .const import (
     CONF_ACTIVE_STATE,
     CONF_API_KEY,
     CONF_AUTO_CLEANUP,
+    CONF_CAMERA_ENTITY,
     CONF_CAPTURE_QUALITY,
     CONF_DEBOUNCE_SECONDS,
     CONF_DURATION_ENTITY,
     CONF_ENABLED,
     CONF_EXCLUDE_STATES,
     CONF_FPS,
+    CONF_HA_BASE_URL,
     CONF_INSTANCE_NAME,
     CONF_INTERVAL_MODE,
     CONF_INTERVAL_SECONDS,
@@ -81,6 +84,7 @@ from .const import (
     STORAGE_KEY,
     STORAGE_VERSION,
     STREAM_TYPE_DEVICE,
+    STREAM_TYPE_HA_CAMERA,
     STREAM_TYPE_HTTP,
     STREAM_TYPE_RTSP,
 )
@@ -498,7 +502,7 @@ class ChronoSnapOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             # Validate stream URL format
             user_input = dict(user_input)
-            for key in (CONF_PROFILE_NAME, CONF_STREAM_URL, CONF_ACTIVE_STATE):
+            for key in (CONF_PROFILE_NAME, CONF_ACTIVE_STATE):
                 user_input[key] = user_input.get(key, "").strip()
                 if not user_input[key]:
                     errors[key] = "required"
@@ -511,37 +515,63 @@ class ChronoSnapOptionsFlow(config_entries.OptionsFlow):
                 for state in user_input.get(CONF_EXCLUDE_STATES, "").split(",")
             }:
                 errors[CONF_EXCLUDE_STATES] = "active_excluded"
-            stream_url = user_input[CONF_STREAM_URL]
             stream_type = user_input.get(CONF_STREAM_TYPE, DEFAULT_STREAM_TYPE)
-            try:
-                parsed = URL(stream_url)
-                valid_stream = (
-                    (
-                        stream_type == STREAM_TYPE_RTSP
-                        and parsed.scheme in ("rtsp", "rtsps")
-                        and bool(parsed.host)
+            if stream_type == STREAM_TYPE_HA_CAMERA:
+                entity = user_input.get(CONF_CAMERA_ENTITY, "")
+                if not isinstance(entity, str) or not re.fullmatch(
+                    r"camera\.[a-z0-9_]+", entity
+                ):
+                    errors[CONF_CAMERA_ENTITY] = "invalid_camera_entity"
+                elif self.hass.states.get(entity) is None:
+                    errors[CONF_CAMERA_ENTITY] = "camera_entity_not_found"
+                base_url = user_input.get(CONF_HA_BASE_URL, "").strip()
+                if base_url:
+                    try:
+                        user_input[CONF_HA_BASE_URL] = str(validate_base_url(base_url))
+                    except ChronoSnapError:
+                        errors[CONF_HA_BASE_URL] = "invalid_ha_base_url"
+                else:
+                    user_input.pop(CONF_HA_BASE_URL, None)
+                user_input.pop(CONF_STREAM_URL, None)
+            else:
+                stream_url = user_input.get(CONF_STREAM_URL, "").strip()
+                user_input[CONF_STREAM_URL] = stream_url
+                user_input.pop(CONF_CAMERA_ENTITY, None)
+                user_input.pop(CONF_HA_BASE_URL, None)
+                try:
+                    parsed = URL(stream_url)
+                    valid_stream = (
+                        (
+                            stream_type == STREAM_TYPE_RTSP
+                            and parsed.scheme in ("rtsp", "rtsps")
+                            and bool(parsed.host)
+                        )
+                        or (
+                            stream_type == STREAM_TYPE_HTTP
+                            and parsed.scheme in ("http", "https")
+                            and bool(parsed.host)
+                        )
+                        or (
+                            stream_type == STREAM_TYPE_DEVICE
+                            and re.fullmatch(r"/dev/video\d+", stream_url)
+                        )
                     )
-                    or (
-                        stream_type == STREAM_TYPE_HTTP
-                        and parsed.scheme in ("http", "https")
-                        and bool(parsed.host)
-                    )
-                    or (
-                        stream_type == STREAM_TYPE_DEVICE
-                        and re.fullmatch(r"/dev/video\d+", stream_url)
-                    )
-                )
-            except ValueError:
-                valid_stream = False
-            if not valid_stream or len(stream_url) > 2048:
-                errors[CONF_STREAM_URL] = "invalid_stream_url"
+                except ValueError:
+                    valid_stream = False
+                if not stream_url:
+                    errors[CONF_STREAM_URL] = "required"
+                elif not valid_stream or len(stream_url) > 2048:
+                    errors[CONF_STREAM_URL] = "invalid_stream_url"
 
             if not errors:
                 # Store basic info and continue to capture settings
                 if self._editing_profile_id is None:
                     self._editing_profile_id = uuid.uuid4().hex
-                self._profiles.setdefault(self._editing_profile_id, {})
-                self._profiles[self._editing_profile_id].update(user_input)
+                profile = self._profiles.setdefault(self._editing_profile_id, {})
+                # Retain capture settings but discard fields belonging to the old source.
+                for key in (CONF_STREAM_URL, CONF_CAMERA_ENTITY, CONF_HA_BASE_URL):
+                    profile.pop(key, None)
+                profile.update(user_input)
                 return await self.async_step_profile_capture()
 
         # Pre-fill with existing values if editing
@@ -562,10 +592,6 @@ class ChronoSnapOptionsFlow(config_entries.OptionsFlow):
                         default=existing.get(CONF_PROFILE_NAME, ""),
                     ): TextSelector(TextSelectorConfig()),
                     vol.Required(
-                        CONF_STREAM_URL,
-                        default=existing.get(CONF_STREAM_URL, ""),
-                    ): TextSelector(TextSelectorConfig()),
-                    vol.Required(
                         CONF_STREAM_TYPE,
                         default=existing.get(CONF_STREAM_TYPE, DEFAULT_STREAM_TYPE),
                     ): SelectSelector(
@@ -574,10 +600,30 @@ class ChronoSnapOptionsFlow(config_entries.OptionsFlow):
                                 {"value": STREAM_TYPE_RTSP, "label": "RTSP"},
                                 {"value": STREAM_TYPE_HTTP, "label": "HTTP/HTTPS"},
                                 {"value": STREAM_TYPE_DEVICE, "label": "Local device"},
+                                {
+                                    "value": STREAM_TYPE_HA_CAMERA,
+                                    "label": "Home Assistant camera",
+                                },
                             ],
                             mode=SelectSelectorMode.DROPDOWN,
                         )
                     ),
+                    vol.Optional(
+                        CONF_STREAM_URL,
+                        default=existing.get(CONF_STREAM_URL, ""),
+                    ): TextSelector(TextSelectorConfig()),
+                    vol.Optional(
+                        CONF_CAMERA_ENTITY,
+                        **(
+                            {"default": existing[CONF_CAMERA_ENTITY]}
+                            if existing.get(CONF_CAMERA_ENTITY)
+                            else {}
+                        ),
+                    ): EntitySelector(EntitySelectorConfig(domain="camera")),
+                    vol.Optional(
+                        CONF_HA_BASE_URL,
+                        default=existing.get(CONF_HA_BASE_URL, ""),
+                    ): TextSelector(TextSelectorConfig()),
                     vol.Required(
                         CONF_TRIGGER_ENTITY,
                         default=existing.get(CONF_TRIGGER_ENTITY),

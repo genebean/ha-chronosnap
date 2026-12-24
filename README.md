@@ -16,6 +16,7 @@ A Home Assistant custom integration for [ChronoSnap](https://github.com/kernelka
 
 - **UI-based configuration** - no YAML editing required
 - **Entity selectors** - pick any entity and enter its raw trigger state from Developer Tools > States
+- **Home Assistant camera entities** - capture snapshots through Home Assistant without a separate RTSP or HTTP camera URL
 - **Multiple profiles** - run different timelapses simultaneously on different cameras
 - **Flexible capture intervals:**
   - **Fixed** - capture every N seconds (minimum 10s)
@@ -150,13 +151,26 @@ If the key expires, Home Assistant prompts for reauthentication.
 |---|---|---|
 | **Automatic timelapse** | Arm the profile for future trigger transitions; also exposed as a switch on the profile device | On |
 | **Profile name** | A friendly name for this timelapse profile | Required |
-| **Camera stream URL** | The RTSP, HTTP, or device URL for the camera | Required |
-| **Stream type** | Protocol type: RTSP, HTTP/HTTPS, or Local device | RTSP |
+| **Stream type** | RTSP, HTTP/HTTPS, Local device, or Home Assistant camera | RTSP |
+| **Camera stream URL** | The RTSP, HTTP, or device URL for the camera | Required for direct URL/device sources |
+| **Home Assistant camera** | Select an existing `camera.*` entity | Required for Home Assistant camera sources |
+| **Home Assistant base URL** | HTTP(S) origin reachable from the ChronoSnap server, e.g. `http://homeassistant.local:8123` | Auto-detect internal URL |
 | **Trigger entity** | The Home Assistant entity to watch for state changes | Required |
 | **Active state** | The state value that starts capturing. Capturing stops when the entity leaves this state. | Required |
 | **Exclude states** | Comma-separated list of states that should NOT trigger a stop. Useful for temporary intermediate states. | Empty |
 | **Start delay** | Seconds to wait after the entity enters the active state before creating the job. If the entity leaves the active state during this window, the job is never created. | 0 |
 | **Stop debounce** | Seconds to wait after the entity leaves the active state before stopping the job. Prevents false triggers from brief state fluctuations. | 10 |
+
+### Using a Home Assistant camera entity
+
+Select **Home Assistant camera** as the stream type and pick a camera entity. Leave the camera stream URL blank. The trigger entity can be entirely separate (for example, a 3D printer's print-status sensor).
+
+ChronoSnap still performs the scheduled captures and builds the video. The integration supplies a recording-specific HTTP snapshot URL that retrieves the selected entity's current image through Home Assistant's camera API. No additional direct connection from ChronoSnap to the camera, Home Assistant long-lived access token, or companion server is required. The camera integration must support snapshots.
+
+- The ChronoSnap server (including its container, if applicable) must be able to reach Home Assistant's HTTP server. The integration tries Home Assistant's internal URL by default. Set the optional base URL if that address is not reachable from ChronoSnap. Use an HTTP(S) origin without an additional path or credentials.
+- A random HTTP Basic credential is generated per recording and grants access only to the assigned camera while that recording is starting or capturing. Home Assistant persists only its hash for restart recovery; the credential is revoked when capture completion is confirmed. Avoid sharing ChronoSnap job URLs or unredacted server logs. Use HTTPS or a trusted private network because HTTP Basic credentials are not encrypted over plain HTTP.
+- During a Home Assistant restart or camera outage, snapshots may temporarily fail; capture can resume when Home Assistant and the camera are available again. A start request that fails without a confirmed job ID revokes its credential.
+- Existing RTSP, HTTP and local device configurations work as before. Stop active Home Assistant camera recordings before downgrading the integration.
 
 ### Capture & Video Settings (Step 2)
 
@@ -297,7 +311,7 @@ logger:
 ## Requirements
 
 - [ChronoSnap](https://github.com/kernelkaribou/chronosnap) instance with API key configured
-- Camera accessible via RTSP, HTTP, or local device from the ChronoSnap server
+- Camera accessible via RTSP, HTTP, or local device from the ChronoSnap server, or a Home Assistant camera entity with HA reachable from ChronoSnap
 - Home Assistant 2024.1+
 
 ## Development

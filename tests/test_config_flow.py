@@ -115,6 +115,74 @@ class OptionsTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result["step_id"], "profile_capture")
 
+    async def test_ha_camera_selector_and_source_switch(self):
+        form = await self.options.async_step_profile_basic()
+        selector = next(
+            value
+            for key, value in form["data_schema"].schema.items()
+            if key.schema == "camera_entity"
+        )
+        self.assertEqual(selector.config["domain"], "camera")
+        self.c.hass.set_state("unavailable", "camera.printer")
+        values = {
+            **PROFILE,
+            "stream_type": "ha_camera",
+            "camera_entity": "camera.printer",
+            "ha_base_url": "https://ha.example",
+        }
+        result = await self.options.async_step_profile_basic(values)
+        self.assertEqual(result["step_id"], "profile_capture")
+        saved = self.options._profiles["p"]
+        self.assertEqual(saved["camera_entity"], "camera.printer")
+        self.assertNotIn("stream_url", saved)
+        self.assertEqual(saved["ha_base_url"], "https://ha.example")
+        result = await self.options.async_step_profile_basic(PROFILE)
+        self.assertEqual(result["step_id"], "profile_capture")
+        self.assertNotIn("camera_entity", saved)
+        self.assertNotIn("ha_base_url", saved)
+        self.assertEqual(saved["stream_url"], PROFILE["stream_url"])
+
+    async def test_ha_camera_validation(self):
+        for value, error in (
+            ("", "invalid_camera_entity"),
+            ("sensor.printer", "invalid_camera_entity"),
+            ("camera.missing", "camera_entity_not_found"),
+        ):
+            result = await self.options.async_step_profile_basic(
+                {
+                    **PROFILE,
+                    "stream_type": "ha_camera",
+                    "camera_entity": value,
+                }
+            )
+            self.assertEqual(result["errors"]["camera_entity"], error)
+        self.c.hass.set_state("idle", "camera.printer")
+        for base in (
+            "ftp://ha.local",
+            "http://user:pass@ha.local",
+            "http://ha.local/path",
+            "https://ha.local?token=abc",
+            "https://ha.local#foo",
+        ):
+            result = await self.options.async_step_profile_basic(
+                {
+                    **PROFILE,
+                    "stream_type": "ha_camera",
+                    "camera_entity": "camera.printer",
+                    "ha_base_url": base,
+                }
+            )
+            self.assertEqual(result["errors"]["ha_base_url"], "invalid_ha_base_url")
+        result = await self.options.async_step_profile_basic(
+            {
+                **PROFILE,
+                "stream_type": "ha_camera",
+                "camera_entity": "camera.printer",
+            }
+        )
+        self.assertEqual(result["step_id"], "profile_capture")
+        self.assertNotIn("ha_base_url", self.options._profiles["p"])
+
     async def test_invalid_resolution_does_not_finish_flow(self):
         result = await self.options.async_step_profile_capture(
             {

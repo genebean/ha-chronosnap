@@ -6,7 +6,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from homeassistant import bootstrap, config_entries, loader
+from aiohttp.test_utils import make_mocked_request
+from homeassistant import auth, bootstrap, config_entries, loader
 from homeassistant.components import persistent_notification
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -64,10 +65,11 @@ async def lifecycle():
         hass.config_entries = config_entries.ConfigEntries(hass, {})
         try:
             if load_base := getattr(bootstrap, "async_load_base_functionality", None):
-                assert await load_base(hass)
+                assert await load_base(hass) is not False
             else:
                 await hass.config_entries.async_initialize()
                 await bootstrap.load_registries(hass)
+            hass.auth = await auth.auth_manager_from_config(hass, [], [])
             await hass.async_start()
             hass.states.async_set(TRIGGER, "on")
             with patch.object(
@@ -85,6 +87,14 @@ async def lifecycle():
                 assert entry.state is config_entries.ConfigEntryState.LOADED, (
                     entry.state
                 )
+                # Resolve the registered view through the real HA HTTP router.
+                request = make_mocked_request(
+                    "GET", f"/api/chronosnap/snapshot/{entry.entry_id}/unknown"
+                )
+                match = await hass.http.app.router.resolve(request)
+                request._match_info = match
+                response = await match.handler(request)
+                assert response.status == 401
                 options = hass.config_entries.options
                 result = await options.async_init(entry.entry_id)
                 flow_id = result["flow_id"]
